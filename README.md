@@ -61,3 +61,27 @@ Supported:
 • MS Hosting
 • Botkeep
 • Railway
+
+## Start after a reboot
+
+On managed hosting, keep `python3 main.py` as the startup command and enable automatic container startup in the panel if available. The provider controls when containers start.
+
+On a Linux x86_64 server with systemd and Python 3.11+, run these commands from the repository root. Stop any other instance on the same port first.
+
+```sh
+sudo install -Dm644 -t /opt/wispbyte-cloudflare main.py
+sudo install -m644 wispbyte-cloudflare.service /etc/systemd/system/
+sudo touch /etc/wispbyte-cloudflare.env
+sudo chmod 600 /etc/wispbyte-cloudflare.env
+sudoedit /etc/wispbyte-cloudflare.env
+```
+
+Enter one `KEY=value` per line. Set `VLESS_UUID` and `CLOUDFLARE_TUNNEL_TOKEN` to your private values. Set `XRAY_PORT` to the tunnel's local service port above 1023 and `WS_PATH` to the client path. The listener binds to all interfaces. Block external access to the local service port. Use different ports if both projects share a server.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now wispbyte-cloudflare.service
+sudo systemctl status wispbyte-cloudflare.service
+```
+
+The service stores runtime files in `/var/lib/wispbyte-cloudflare` and restarts the launcher after 15 seconds if it exits. After updating the installed script or settings, run `sudo systemctl restart wispbyte-cloudflare`. Check boot logs with `sudo journalctl -b -u wispbyte-cloudflare`.

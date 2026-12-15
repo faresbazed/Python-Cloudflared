@@ -1,0 +1,20 @@
+[Unit]
+Description=Wispbyte Xray and Cloudflare Tunnel launcher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=wispbyte-cloudflare
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/wispbyte-cloudflare
+EnvironmentFile=/etc/wispbyte-cloudflare.env
+ExecStart=/usr/bin/python3 -B /opt/wispbyte-cloudflare/main.py
+Restart=always
+RestartSec=15s
+TimeoutStopSec=20s
+UMask=0077
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
