@@ -52,7 +52,6 @@ TUNNEL_PROTOCOL = os.environ.get("TUNNEL_PROTOCOL", "http2").strip().lower()
 XRAY_VERSION = os.environ.get("XRAY_VERSION", "latest").strip()
 CLOUDFLARED_VERSION = os.environ.get("CLOUDFLARED_VERSION", "latest").strip()
 
-children = []
 stopping = False
 
 
@@ -174,27 +173,75 @@ def write_xray_config():
     XRAY_CONFIG.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
 
-def terminate_children():
-    global stopping
-    stopping = True
+def terminate_children(children):
     for process in children:
         if process.poll() is None:
             try:
                 process.terminate()
             except Exception:
                 pass
-    deadline = time.time() + 8
+    deadline = time.monotonic() + 8
     for process in children:
         if process.poll() is None:
             try:
-                process.wait(timeout=max(0.1, deadline - time.time()))
+                process.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
 
 
 def signal_handler(signum, _frame):
-    log(f"Received signal {signum}; stopping processes.")
-    terminate_children()
+    global stopping
+    stopping = True
+
+
+class Service:
+    def __init__(self, name, command):
+        self.name = name
+        self.command = command
+        self.process = None
+        self.retry_at = 0
+        self.delay = 2
+
+    def retry(self, now, reason):
+        log(f"{self.name} {reason}. Retrying in {self.delay}s.")
+        self.retry_at = now + self.delay
+        self.delay = min(60, self.delay * 2)
+
+    def tick(self, now, allow_start=True):
+        if self.process is not None:
+            code = self.process.poll()
+            if code is not None:
+                self.process = None
+                uptime = int(now - self.started_at)
+                if uptime >= 60:
+                    self.delay = 2
+                self.retry(now, f"exited with code {code} after {uptime}s")
+            return
+
+        if allow_start and now >= self.retry_at and not stopping:
+            try:
+                self.process = subprocess.Popen(self.command, cwd=str(BASE_DIR))
+            except OSError as exc:
+                self.retry(now, f"failed to start ({exc.strerror or type(exc).__name__})")
+            else:
+                self.started_at = now
+                log(f"Started {self.name} (PID {self.process.pid}).")
+
+
+def supervise(xray, tunnel):
+    try:
+        while not stopping:
+            now = time.monotonic()
+            xray.tick(now)
+            # Preserve the startup grace period without stopping an existing tunnel.
+            ready = xray.process is not None and now - xray.started_at >= 1
+            tunnel.tick(now, allow_start=ready)
+            if not stopping:
+                time.sleep(1)
+    finally:
+        log("Stopping processes.")
+        terminate_children([s.process for s in (xray, tunnel) if s.process is not None])
 
 
 def main():
@@ -226,25 +273,11 @@ def main():
             print(check.stdout, flush=True)
             return check.returncode
 
-        log(f"VLESS UUID: {UUID}")
         log(f"WebSocket path: {WS_PATH}")
         log(f"Xray listener: 0.0.0.0:{XRAY_PORT}")
         log(f"Tunnel hostname: {HOSTNAME}")
         log(f"Cloudflare transport: {TUNNEL_PROTOCOL}")
-        log("Starting Xray...")
-
-        xray = subprocess.Popen(
-            [str(XRAY_BIN), "run", "-config", str(XRAY_CONFIG)],
-            cwd=str(BASE_DIR),
-        )
-        children.append(xray)
-
-        time.sleep(1)
-        if xray.poll() is not None:
-            log(f"ERROR: Xray exited immediately with code {xray.returncode}.")
-            return xray.returncode or 1
-
-        log("Starting Cloudflare Tunnel...")
+        xray_cmd = [str(XRAY_BIN), "run", "-config", str(XRAY_CONFIG)]
         tunnel_cmd = [
             str(CLOUDFLARED_BIN),
             "tunnel",
@@ -255,25 +288,7 @@ def main():
             "--token",
             TOKEN,
         ]
-        cloudflared = subprocess.Popen(tunnel_cmd, cwd=str(BASE_DIR))
-        children.append(cloudflared)
-        log("Xray and cloudflared started. Monitoring both processes.")
-
-        while not stopping:
-            xray_code = xray.poll()
-            tunnel_code = cloudflared.poll()
-
-            if xray_code is not None:
-                log(f"ERROR: Xray exited with code {xray_code}; stopping tunnel.")
-                return xray_code or 1
-            if tunnel_code is not None:
-                log(
-                    f"ERROR: cloudflared exited with code {tunnel_code}; "
-                    "stopping Xray. Check token, tunnel status, and logs above."
-                )
-                return tunnel_code or 1
-            time.sleep(2)
-
+        supervise(Service("Xray", xray_cmd), Service("cloudflared", tunnel_cmd))
         return 0
     except urllib.error.HTTPError as exc:
         log(f"ERROR: Download/update request failed: HTTP {exc.code} for {exc.url}")
@@ -287,8 +302,6 @@ def main():
     except subprocess.TimeoutExpired:
         log("ERROR: Xray configuration test timed out.")
         return 1
-    finally:
-        terminate_children()
 
 
 if __name__ == "__main__":
